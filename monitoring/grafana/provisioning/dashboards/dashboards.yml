@@ -1,0 +1,15 @@
+# Grafana dashboard provisioning — auto-loads JSON dashboards from ./json
+apiVersion: 1
+
+providers:
+  - name: 'Urdu Voice Dashboards'
+    orgId: 1
+    folder: 'Urdu Voice'
+    folderUid: 'urdu-voice'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/json
+      foldersFromFilesStructure: false

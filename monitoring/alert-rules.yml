@@ -1,0 +1,26 @@
+groups:
+  - name: urdu-voice-backup-alerts
+    rules:
+      # The job label MUST match the node-exporter job in prometheus.yml
+      # ('node-platform') that exposes the MongoDB-backup textfile metric.
+      - alert: MongoBackupMissingMetric
+        expr: absent(navai_backup_last_success_timestamp_seconds{job="node-platform"})
+        for: 15m
+        labels:
+          severity: warning
+          service: backup
+        annotations:
+          description: Backup metric from the platform VM is missing. Check the node_exporter textfile collector and the backup systemd timer.
+
+      - alert: MongoBackupStale
+        expr: time() - max by (instance, role) (navai_backup_last_success_timestamp_seconds{job="node-platform"}) > 129600
+        for: 15m
+        labels:
+          severity: critical
+          service: backup
+        annotations:
+          description: Last successful MongoDB backup on the platform VM is older than 36 hours.
+
+# NOTE: the backup script (../scripts/run_mongodb_backup.sh) still emits metrics
+# named navai_backup_* for drop-in compatibility. If you rename them in the
+# script, rename the expr metric names here to match.

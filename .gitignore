@@ -1,0 +1,26 @@
+# Secrets / env
+.env
+.env.*
+!.env.example
+
+# Keys / certs (TLS for the Asterisk<->LiveKit interconnect, age keys, etc.)
+*.key
+*.crt
+*.pem
+asterisk/keys/
+
+# Service-account credentials
+service-account*.json
+*-service-account.json
+
+# Local state / backups
+backups/
+*.archive.gz
+*.archive.gz.age
+.monitoring-hash
+.backup-*/
+
+# OS / editor cruft
+.DS_Store
+*.swp
+*.bak

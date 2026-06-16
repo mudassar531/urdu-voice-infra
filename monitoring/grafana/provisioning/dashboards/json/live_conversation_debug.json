@@ -1,0 +1,329 @@
+{
+  "dashboard": {
+    "title": "Live Call Conversation Debugging",
+    "uid": "live-conversation-debug",
+    "timezone": "browser",
+    "schemaVersion": 38,
+    "tags": ["voice-agent", "debugging", "conversations"],
+    "refresh": "10s",
+    "time": {
+      "from": "now-15m",
+      "to": "now"
+    },
+    "templating": {
+      "list": [
+        {
+          "name": "room",
+          "type": "query",
+          "label": "Room / Call ID",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "query": {
+            "label": "room",
+            "refId": "LokiVariableQueryEditor-VariableQuery",
+            "stream": "",
+            "type": 1
+          },
+          "refresh": 1,
+          "multi": false,
+          "includeAll": false,
+          "allValue": ".*",
+          "current": {
+            "selected": false,
+            "text": "",
+            "value": ""
+          }
+        },
+        {
+          "name": "tenant",
+          "type": "query",
+          "label": "Tenant",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "query": {
+            "label": "tenant",
+            "refId": "LokiVariableQueryEditor-VariableQuery",
+            "stream": "",
+            "type": 1
+          },
+          "refresh": 1,
+          "multi": false,
+          "includeAll": true,
+          "allValue": ".*",
+          "current": {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          }
+        }
+      ]
+    },
+    "panels": [
+      {
+        "type": "row",
+        "title": "Live Conversation Stream",
+        "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+        "collapsed": false,
+        "id": 100
+      },
+      {
+        "id": 1,
+        "type": "logs",
+        "title": "Live Call Conversations (All Active Calls)",
+        "gridPos": { "h": 12, "w": 24, "x": 0, "y": 1 },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "targets": [
+          {
+            "expr": "{service=\"agent\", tenant=~\"$tenant\"} |= \"User said\" or \"[KB]\" or \"Agent response\" | json | line_format \"{{.timestamp}} | {{.room}} | {{.tenant}} | {{.message}}\"",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showTime": true,
+          "showLabels": false,
+          "showCommonLabels": false,
+          "wrapLogMessage": true,
+          "prettifyLogMessage": false,
+          "enableLogDetails": true,
+          "sortOrder": "Descending",
+          "dedupStrategy": "none"
+        }
+      },
+      {
+        "type": "row",
+        "title": "Single Call Deep Dive",
+        "gridPos": { "h": 1, "w": 24, "x": 0, "y": 13 },
+        "collapsed": false,
+        "id": 101
+      },
+      {
+        "id": 2,
+        "type": "logs",
+        "title": "Call Detail: $room",
+        "gridPos": { "h": 12, "w": 24, "x": 0, "y": 14 },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "targets": [
+          {
+            "expr": "{service=\"agent\", room=\"$room\"} | json | line_format \"{{.timestamp}} | {{.level}} | {{.message}}\"",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showTime": true,
+          "showLabels": false,
+          "showCommonLabels": false,
+          "wrapLogMessage": true,
+          "prettifyLogMessage": false,
+          "enableLogDetails": true,
+          "sortOrder": "Ascending",
+          "dedupStrategy": "none"
+        }
+      },
+      {
+        "type": "row",
+        "title": "Conversation Quality Metrics",
+        "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 },
+        "collapsed": false,
+        "id": 102
+      },
+      {
+        "id": 3,
+        "type": "stat",
+        "title": "KB Match Rate (Last 5m)",
+        "gridPos": { "h": 4, "w": 6, "x": 0, "y": 27 },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "targets": [
+          {
+            "expr": "sum(count_over_time({service=\"agent\"} |= \"[KB] Best match\" [5m])) / sum(count_over_time({service=\"agent\"} |= \"[KB] Querying\" [5m]))",
+            "refId": "A",
+            "instant": true
+          }
+        ],
+        "options": {
+          "reduceOptions": {
+            "calcs": ["lastNotNull"]
+          },
+          "orientation": "auto",
+          "textMode": "auto",
+          "colorMode": "background"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percentunit",
+            "decimals": 1,
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                { "color": "red", "value": null },
+                { "color": "yellow", "value": 0.7 },
+                { "color": "green", "value": 0.8 }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": 4,
+        "type": "stat",
+        "title": "Active Calls (Last 30s)",
+        "gridPos": { "h": 4, "w": 6, "x": 6, "y": 27 },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "targets": [
+          {
+            "expr": "count(count by (room) (count_over_time({service=\"agent\"} [30s])))",
+            "refId": "A",
+            "instant": true
+          }
+        ],
+        "options": {
+          "reduceOptions": {
+            "calcs": ["lastNotNull"]
+          },
+          "colorMode": "value",
+          "graphMode": "none",
+          "textMode": "auto",
+          "orientation": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "none",
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                { "color": "green", "value": null },
+                { "color": "yellow", "value": 5 },
+                { "color": "red", "value": 10 }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": 5,
+        "type": "timeseries",
+        "title": "Conversation Activity (turns/min)",
+        "gridPos": { "h": 8, "w": 12, "x": 12, "y": 27 },
+        "datasource": {
+          "type": "loki",
+          "uid": "loki"
+        },
+        "targets": [
+          {
+            "expr": "sum(rate({service=\"agent\"} |= \"User said\" [1m])) * 60",
+            "legendFormat": "User turns",
+            "refId": "A"
+          },
+          {
+            "expr": "sum(rate({service=\"agent\"} |= \"Agent response\" [1m])) * 60",
+            "legendFormat": "Agent turns",
+            "refId": "B"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "none",
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "fillOpacity": 10,
+              "pointSize": 5,
+              "showPoints": "never"
+            }
+          }
+        }
+      },
+      {
+        "type": "row",
+        "title": "Component-Specific Debugging",
+        "gridPos": { "h": 1, "w": 24, "x": 0, "y": 35 },
+        "collapsed": true,
+        "id": 103,
+        "panels": [
+          {
+            "id": 6,
+            "type": "logs",
+            "title": "STT Transcriptions Only",
+            "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+            "datasource": {
+              "type": "loki",
+              "uid": "loki"
+            },
+            "targets": [
+              {
+                "expr": "{service=\"agent\", room=\"$room\"} |= \"User said\" | json | line_format \"{{.timestamp}} | USER: {{.message}}\"",
+                "refId": "A"
+              }
+            ],
+            "options": {
+              "showTime": true,
+              "showLabels": false,
+              "wrapLogMessage": true,
+              "sortOrder": "Ascending"
+            }
+          },
+          {
+            "id": 7,
+            "type": "logs",
+            "title": "Agent Responses Only (TTS)",
+            "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+            "datasource": {
+              "type": "loki",
+              "uid": "loki"
+            },
+            "targets": [
+              {
+                "expr": "{service=\"agent\", room=\"$room\"} |= \"Agent response (via TTS callback)\" | json | line_format \"{{.timestamp}} | AGENT: {{.message}}\"",
+                "refId": "A"
+              }
+            ],
+            "options": {
+              "showTime": true,
+              "showLabels": false,
+              "wrapLogMessage": true,
+              "sortOrder": "Ascending"
+            }
+          },
+          {
+            "id": 8,
+            "type": "logs",
+            "title": "Knowledge Base Activity",
+            "gridPos": { "h": 8, "w": 24, "x": 0, "y": 44 },
+            "datasource": {
+              "type": "loki",
+              "uid": "loki"
+            },
+            "targets": [
+              {
+                "expr": "{service=\"agent\", room=\"$room\"} |= \"[KB]\" | json | line_format \"{{.timestamp}} | {{.message}}\"",
+                "refId": "A"
+              }
+            ],
+            "options": {
+              "showTime": true,
+              "showLabels": false,
+              "wrapLogMessage": true,
+              "sortOrder": "Ascending"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "overwrite": true
+}

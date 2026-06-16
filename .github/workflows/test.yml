@@ -1,0 +1,60 @@
+name: Test
+
+# ============================================================================
+# TEMPLATE workflow (urdu-voice-infra). Platform-side fast feedback on PRs.
+# Lives in the urdu-voice-PLATFORM repo (services/api + services/dashboard).
+# No deploys here — deploys are manual/gated and live in deploy.yml.
+# No secrets required.
+# ============================================================================
+on:
+  pull_request:
+    branches: [staging, main]
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API — lint + jest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: services/api/package-lock.json
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      # Tests are informational until the suite stabilizes — then drop
+      # continue-on-error to make them a real gate.
+      - name: Jest
+        run: npm test -- --ci
+        continue-on-error: true
+
+  dashboard:
+    name: Dashboard — lint + typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: services/dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: services/dashboard/package-lock.json
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+        continue-on-error: true

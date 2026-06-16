@@ -1,0 +1,124 @@
+# Prometheus configuration for the Urdu Voice platform (TEMPLATE)
+#
+# Scrapes:
+#   - voice agent (Python prometheus_client) on :8082/metrics  (health port)
+#   - platform api (Node prom-client)        on :9091/metrics
+#   - node-exporter / cAdvisor               for VM + container metrics
+#
+# Replace every <PLACEHOLDER> host with your real target. When all planes run on
+# one VM, use container/service names (agent:8082, api:9091, ...). When split
+# across VMs, use the private IPs/hostnames of each VM. NO real IPs are committed.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  external_labels:
+    environment: '${ENVIRONMENT:-development}'
+    cluster: 'urdu-voice'
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          - alertmanager:9093
+
+rule_files:
+  - "/etc/prometheus/alert-rules.yml"
+
+scrape_configs:
+  # Voice agent metrics — served on the HEALTH port (8082), NOT a separate
+  # metrics port. (METRICS_PORT in the agent .env is vestigial/unused.)
+  - job_name: 'urdu-voice-agent'
+    static_configs:
+      - targets: ['<AGENT_HOST>:8082']      # e.g. agent:8082 (same VM) or <AGENT_VM_IP>:8082
+        labels:
+          role: 'voice-agent'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+
+  # Platform API metrics (Node.js prom-client)
+  - job_name: 'urdu-voice-api'
+    static_configs:
+      - targets: ['<API_HOST>:9091']        # e.g. api:9091 or <PLATFORM_VM_IP>:9091
+        labels:
+          role: 'platform'
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+
+  # Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+    scrape_interval: 60s
+
+  # =============================================================================
+  # VM-level metrics (CPU/Memory/Disk/Network) — requires node-exporter per VM.
+  # The MongoDB backup textfile metric is exported by the platform-VM node-exporter
+  # (job name MUST stay 'node-platform' to match alert-rules.yml).
+  # =============================================================================
+  - job_name: 'node-agent'
+    static_configs:
+      - targets: ['<AGENT_HOST>:9100']
+        labels:
+          role: 'voice-agent'
+    scrape_interval: 30s
+
+  - job_name: 'node-platform'
+    static_configs:
+      - targets: ['<API_HOST>:9100']
+        labels:
+          role: 'platform'
+    scrape_interval: 30s
+
+  - job_name: 'node-monitoring'
+    static_configs:
+      - targets: ['localhost:9100']
+        labels:
+          role: 'monitoring'
+    scrape_interval: 30s
+
+  # =============================================================================
+  # Container metrics — requires cAdvisor per VM.
+  # =============================================================================
+  - job_name: 'cadvisor-agent'
+    static_configs:
+      - targets: ['<AGENT_HOST>:8081']
+        labels:
+          role: 'voice-agent'
+    scrape_interval: 30s
+    metrics_path: /metrics
+
+  - job_name: 'cadvisor-platform'
+    static_configs:
+      - targets: ['<API_HOST>:8081']
+        labels:
+          role: 'platform'
+    scrape_interval: 30s
+    metrics_path: /metrics
+
+  # MongoDB / Redis exporters (optional — uncomment if deployed)
+  # - job_name: 'mongodb'
+  #   static_configs:
+  #     - targets: ['mongodb-exporter:9216']
+  # - job_name: 'redis'
+  #   static_configs:
+  #     - targets: ['redis-exporter:9121']
+
+  # External STT/TTS health via blackbox-exporter (optional — Urdu engine seam)
+  # - job_name: 'blackbox-http'
+  #   metrics_path: /probe
+  #   params:
+  #     module: [http_2xx]
+  #   static_configs:
+  #     - targets:
+  #       - http://<URDU_STT_HOST>:8080   # Urdu STT health (future)
+  #       - http://<URDU_TTS_HOST>:8080   # Urdu TTS health (future)
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: blackbox-exporter:9115

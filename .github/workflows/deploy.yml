@@ -1,0 +1,244 @@
+name: Deploy Platform
+
+# ============================================================================
+# TEMPLATE workflow (urdu-voice-infra). Lives in the urdu-voice-PLATFORM repo
+# alongside docker-compose-platform.yml + services/{api,dashboard}. Copied here
+# as a blueprint.
+#
+# REQUIRED SECRETS (configure under repo Settings -> Environments staging/prod):
+#   SSH_HOST, SSH_USER, SSH_PORT (default 22), SSH_PRIVATE_KEY, DEPLOY_DIR
+# No persistent GHCR creds on the VM — the workflow pipes GITHUB_TOKEN over SSH
+# for an ephemeral docker login. Set up `staging` (no reviewer) and `prod`
+# (required reviewer) GitHub Environments before first run.
+# ============================================================================
+#
+# Triggers: push to staging -> auto staging deploy; workflow_dispatch -> pick env.
+# Pipeline: setup -> build (matrix api+dashboard) -> deploy -> smoke
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [staging, prod]
+      services:
+        description: "Services to redeploy"
+        required: true
+        default: both
+        type: choice
+        options: [both, api, dashboard]
+
+concurrency:
+  group: deploy-${{ github.event.inputs.environment || 'staging' }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  setup:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.vars.outputs.environment }}
+      services:    ${{ steps.vars.outputs.services }}
+    steps:
+      - id: vars
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "services=both"        >> "$GITHUB_OUTPUT"
+          else
+            echo "environment=${{ inputs.environment }}" >> "$GITHUB_OUTPUT"
+            echo "services=${{ inputs.services }}"       >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.service }}
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [api, dashboard]
+    outputs:
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      repo_lc:   ${{ steps.meta.outputs.repo_lc }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute image refs
+        id: meta
+        run: |
+          # ghcr.io/<owner>/<repo>/<service> — owner/repo come from github.repository,
+          # which for this blueprint resolves to mudassar531/urdu-voice-platform.
+          REPO_LC="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          IMAGE_LC="${{ env.REGISTRY }}/${REPO_LC}/${{ matrix.service }}"
+          { echo "repo_lc=$REPO_LC"; echo "short_sha=$SHORT_SHA"; echo "image_lc=$IMAGE_LC"; } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: services/${{ matrix.service }}
+          file: services/${{ matrix.service }}/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_lc }}:${{ needs.setup.outputs.environment }}
+            ${{ steps.meta.outputs.image_lc }}:sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ needs.setup.outputs.environment }}
+          cache-to:   type=gha,scope=${{ matrix.service }}-${{ needs.setup.outputs.environment }},mode=max
+
+  deploy:
+    name: Deploy to ${{ needs.setup.outputs.environment }}
+    needs: [setup, build]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clear stale compose file
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            DEPLOY_DIR="${{ secrets.DEPLOY_DIR }}"
+            mkdir -p "$DEPLOY_DIR"
+            rm -f "$DEPLOY_DIR/docker-compose-platform.yml"
+      - name: Sync docker-compose-platform.yml
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "docker-compose-platform.yml"
+          target: ${{ secrets.DEPLOY_DIR }}
+          overwrite: true
+      - name: Pull, recreate, verify (with rollback on failure)
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_ENV:     ${{ needs.setup.outputs.environment }}
+          DEPLOY_DIR:     ${{ secrets.DEPLOY_DIR }}
+          GHCR_USER:      ${{ github.actor }}
+          GHCR_TOKEN:     ${{ secrets.GITHUB_TOKEN }}
+          REPO_LC:        ${{ needs.build.outputs.repo_lc }}
+          SERVICES_INPUT: ${{ needs.setup.outputs.services }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          envs: DEPLOY_ENV,DEPLOY_DIR,GHCR_USER,GHCR_TOKEN,REPO_LC,SERVICES_INPUT
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_DIR"
+            if [ "$SERVICES_INPUT" = "both" ]; then SERVICES="api dashboard"
+            elif [ "$SERVICES_INPUT" = "api" ]; then SERVICES="api"
+            elif [ "$SERVICES_INPUT" = "dashboard" ]; then SERVICES="dashboard"
+            else echo "::error::unknown services '$SERVICES_INPUT'"; exit 1; fi
+            echo "deploying: $SERVICES"
+            COMPOSE="docker compose -f docker-compose-platform.yml"
+
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+            declare -A PREV
+            for S in $SERVICES; do
+              PREV[$S]=$(docker inspect "uv-$S" --format '{{.Image}}' 2>/dev/null || echo "")
+            done
+            rollback() {
+              local rc=$?
+              if [ $rc -ne 0 ]; then
+                echo "::error::deploy failed (rc=$rc); rolling back"
+                for S in $SERVICES; do
+                  if [ -n "${PREV[$S]:-}" ]; then
+                    docker tag "${PREV[$S]}" "ghcr.io/${REPO_LC}/${S}:${DEPLOY_ENV}" || true
+                  fi
+                done
+                IMAGE_TAG="$DEPLOY_ENV" DOCKER_REGISTRY="ghcr.io" GITHUB_REPOSITORY="$REPO_LC" \
+                  $COMPOSE up -d --force-recreate $SERVICES || true
+                for S in $SERVICES; do docker logs --tail 100 "uv-$S" 2>&1 || true; done
+              fi
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              exit $rc
+            }
+            trap rollback EXIT
+
+            if [ -w .env ]; then
+              for kv in "IMAGE_TAG=$DEPLOY_ENV" "DOCKER_REGISTRY=ghcr.io" "GITHUB_REPOSITORY=$REPO_LC"; do
+                k="${kv%%=*}"; grep -q "^${k}=" .env 2>/dev/null || echo "$kv" >> .env
+              done
+            fi
+
+            for S in $SERVICES; do docker pull "ghcr.io/${REPO_LC}/${S}:${DEPLOY_ENV}"; done
+            for S in $SERVICES; do docker rm -f "uv-$S" 2>/dev/null || true; done
+            IMAGE_TAG="$DEPLOY_ENV" DOCKER_REGISTRY="ghcr.io" GITHUB_REPOSITORY="$REPO_LC" \
+              $COMPOSE up -d --force-recreate --pull always $SERVICES
+            sleep 3
+            for S in $SERVICES; do
+              EXPECTED="ghcr.io/${REPO_LC}/${S}:${DEPLOY_ENV}"
+              EXP_ID=$(docker image inspect "$EXPECTED" --format '{{.Id}}')
+              RUN_ID=$(docker inspect "uv-$S" --format '{{.Image}}')
+              [ "$RUN_ID" = "$EXP_ID" ] || { echo "::error::uv-$S running $RUN_ID, expected $EXP_ID"; exit 1; }
+              STATUS=$(docker inspect "uv-$S" --format '{{.State.Status}}')
+              [ "$STATUS" = "running" ] || { echo "::error::uv-$S status=$STATUS"; exit 1; }
+            done
+            docker image prune -f
+            echo "deploy OK"
+      - name: Dump container state on failure
+        if: failure()
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            docker ps -a --filter name=uv- || true
+            for c in uv-api uv-dashboard; do
+              echo "=== $c (last 200) ==="; docker logs --tail 200 "$c" 2>&1 || true
+            done
+
+  smoke:
+    name: Post-deploy smoke
+    needs: [setup, deploy]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+    steps:
+      - name: Hit /health and dashboard root via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsS http://127.0.0.1:3000/health >/dev/null \
+                 && curl -fsS http://127.0.0.1:8080      >/dev/null; then
+                echo "smoke OK after ${i} attempt(s)"; exit 0
+              fi
+              sleep 3
+            done
+            echo "::error::api /health or dashboard root not 2xx within timeout"
+            exit 1

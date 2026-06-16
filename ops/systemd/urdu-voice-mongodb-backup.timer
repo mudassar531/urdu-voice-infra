@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Urdu Voice MongoDB backup timer
+
+[Timer]
+# Daily at 20:00 UTC (adjust to an off-peak hour for your region; Asia/Karachi
+# is UTC+5, so 20:00 UTC = 01:00 PKT).
+OnCalendar=*-*-* 20:00:00 UTC
+Persistent=true
+Unit=urdu-voice-mongodb-backup.service
+
+[Install]
+WantedBy=timers.target

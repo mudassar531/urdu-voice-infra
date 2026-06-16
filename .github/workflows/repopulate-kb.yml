@@ -1,0 +1,119 @@
+name: Repopulate KB
+
+# ============================================================================
+# TEMPLATE workflow (urdu-voice-infra). Lives in the urdu-voice-AGENT repo.
+# Re-embeds + repopulates the RAG vector store (Qdrant) WITHOUT redeploying any
+# agent code: copies the latest KB sources into the already-running agent
+# container and runs populate_qdrant.py inside it.
+#
+# REQUIRED SECRETS (Settings -> Environments staging/prod):
+#   SSH_HOST, SSH_USER, SSH_PORT, SSH_PRIVATE_KEY, DEPLOY_DIR
+# Embeddings use the VM's attached service account (Vertex AI ADC) and reach
+# Qdrant at the internal http://qdrant:6333.
+#
+# Manual-only — this is a deliberate data operation, never runs on push.
+# ============================================================================
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target server (GitHub Environment holding the SSH_* secrets)."
+        required: true
+        default: staging
+        type: choice
+        options: [staging, prod]
+      force:
+        description: "Drop & recreate each collection before re-embedding."
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: repopulate-kb-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  repopulate:
+    name: Repopulate ${{ inputs.environment }} KB
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bundle latest KB sources
+        run: |
+          set -euo pipefail
+          tar -czf kb-bundle.tgz \
+            knowledge \
+            configs/tenants/_defaults.yaml \
+            scripts/populate_qdrant.py
+          tar -tzf kb-bundle.tgz
+      - name: Copy bundle to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "kb-bundle.tgz"
+          target: ${{ secrets.DEPLOY_DIR }}
+          overwrite: true
+      - name: Repopulate Qdrant inside the agent container
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          envs: DEPLOY_DIR,FORCE_FLAG
+          script: |
+            set -euo pipefail
+            CONTAINER="uv-agent"
+            BUNDLE="$DEPLOY_DIR/kb-bundle.tgz"
+
+            STATUS=$(docker inspect "$CONTAINER" --format '{{.State.Status}}' 2>/dev/null || echo "absent")
+            [ "$STATUS" = "running" ] || { echo "::error::$CONTAINER is '$STATUS' — start it first"; exit 1; }
+
+            STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE" "$BUNDLE"' EXIT
+            tar -xzf "$BUNDLE" -C "$STAGE"
+            tar -C "$STAGE" -cf - knowledge configs scripts | docker cp - "$CONTAINER":/app/
+
+            if [ "$FORCE_FLAG" = "true" ]; then
+              docker exec "$CONTAINER" python scripts/populate_qdrant.py --auto --force
+            else
+              docker exec "$CONTAINER" python scripts/populate_qdrant.py --auto
+            fi
+
+            docker exec "$CONTAINER" python - <<'PY'
+            import os, asyncio
+            from qdrant_client import AsyncQdrantClient
+            async def main():
+                c = AsyncQdrantClient(url=os.getenv("QDRANT_URL", "http://qdrant:6333"))
+                cols = await c.get_collections()
+                for col in cols.collections:
+                    info = await c.get_collection(col.name)
+                    print(f"  {col.name}: {info.points_count} points")
+            asyncio.run(main())
+            PY
+            echo "KB repopulation complete"
+        env:
+          DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+          FORCE_FLAG: ${{ inputs.force }}
+
+  verify:
+    name: Verify KB retrieval
+    needs: repopulate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up SSH key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+      - name: Add host to known_hosts
+        run: ssh-keyscan -p ${{ secrets.SSH_PORT || 22 }} -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
+      - name: Run KB retrieval check
+        run: python eval/check_kb.py --ssh --host ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} --port ${{ secrets.SSH_PORT || 22 }}

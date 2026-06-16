@@ -1,0 +1,26 @@
+{
+  "_comment": "GCS bucket lifecycle for ${BACKUP_GCS_BUCKET}. Apply with: gcloud storage buckets update gs://${BACKUP_GCS_BUCKET} --lifecycle-file=backup.lifecycle.json. Enable versioning separately: gcloud storage buckets update gs://${BACKUP_GCS_BUCKET} --versioning. Service account should be scoped minimally to roles/storage.objectCreator + roles/storage.objectViewer.",
+  "rule": [
+    {
+      "action": { "type": "Delete" },
+      "condition": {
+        "age": 7,
+        "matchesPrefix": ["${BACKUP_GCS_PREFIX}/daily/"]
+      }
+    },
+    {
+      "action": { "type": "Delete" },
+      "condition": {
+        "age": 28,
+        "matchesPrefix": ["${BACKUP_GCS_PREFIX}/weekly/"]
+      }
+    },
+    {
+      "action": { "type": "Delete" },
+      "condition": {
+        "age": 93,
+        "matchesPrefix": ["${BACKUP_GCS_PREFIX}/monthly/"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+# Caddy reverse proxy for the Urdu Voice monitoring stack (TEMPLATE)
+# Auto-provisions Let's Encrypt TLS for the monitoring domain on first run.
+#
+# ${MONITORING_DOMAIN} is set by docker-compose-monitoring.yml (caddy service).
+# For a real public host set it in .env (e.g. monitoring.example.com); for local
+# use it defaults to `localhost` (Caddy serves a self-signed cert).
+#
+# FIXED DRIFT: upstream is grafana:3200 (matches GF_SERVER_HTTP_PORT=3200), NOT
+# the old grafana:3000 — the Grafana container listens on 3200 to avoid clashing
+# with the platform API on 3000.
+
+{$MONITORING_DOMAIN} {
+    reverse_proxy grafana:3200
+}
+
+# Optional: expose Prometheus too (uncomment + set a separate hostname)
+# prometheus.{$MONITORING_DOMAIN} {
+#     reverse_proxy prometheus:9090
+# }

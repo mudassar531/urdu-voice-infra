@@ -1,0 +1,18 @@
+[Unit]
+Description=Urdu Voice MongoDB backup to Google Cloud Storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+# Adjust the install path to where you deploy the infra repo on the host.
+EnvironmentFile=/opt/urdu-voice/.env
+ExecStart=/opt/urdu-voice/scripts/run_mongodb_backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=multi-user.target

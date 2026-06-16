@@ -1,0 +1,292 @@
+# ============================================================================
+# docker-compose-platform.yml — Platform stack (urdu-voice-infra TEMPLATE)
+# ============================================================================
+# Control-plane VM: API + Dashboard + MongoDB + Redis + VM-level monitoring
+# agents (node-exporter / cAdvisor / promtail). Runs alongside
+# docker-compose-monitoring.yml on the same host (or a dedicated platform VM).
+#
+# All real hosts/registries/creds are placeholders or .env references. Required
+# vars (compose errors if unset): REDIS_PASSWORD, JWT_SECRET, INTERNAL_API_KEY.
+# Build context paths (./services/api, ./services/dashboard) refer to the
+# urdu-voice-platform repo checkout — adjust if you co-locate differently.
+# ============================================================================
+
+services:
+  # ===========================================================================
+  # DATABASE & CACHE
+  # ===========================================================================
+  mongodb:
+    cpus: "1.00"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+    image: mongo:7.0
+    container_name: uv-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-urduvoice}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?MONGO_PASSWORD environment variable is required}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-urduvoice}
+    volumes:
+      - mongodb_data:/data/db
+      - ./backups/mongodb:/backups
+    ports:
+      - "27017:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    cpus: "0.35"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+    image: redis:7-alpine
+    container_name: uv-redis
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD environment variable is required}
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===========================================================================
+  # APPLICATION SERVICES (built from the urdu-voice-platform repo)
+  # ===========================================================================
+  api:
+    cpus: "1.00"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+    # GHCR image; falls back to a local build of ./services/api.
+    # DOCKER_REGISTRY + GITHUB_REPOSITORY default to placeholders — override in .env.
+    image: ${DOCKER_REGISTRY:-ghcr.io}/${GITHUB_REPOSITORY:-mudassar531/urdu-voice-platform}/api:${IMAGE_TAG:-latest}
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: uv-api
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+
+      # Database (built from the same creds the mongo container uses)
+      MONGODB_URI: mongodb://${MONGO_USER:-urduvoice}:${MONGO_PASSWORD:?MONGO_PASSWORD environment variable is required}@mongodb:27017/${MONGO_DB:-urduvoice}?authSource=admin
+
+      # Redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD environment variable is required}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD environment variable is required}@redis:6379
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+
+      # JWT
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET environment variable is required}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-RS256}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      JWT_ACCESS_EXPIRES_IN: 15m
+      JWT_REFRESH_EXPIRES_IN: 7d
+
+      # CORS
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173,http://localhost:80}
+
+      # Internal API key (agent <-> platform /internal/* auth)
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?INTERNAL_API_KEY environment variable is required}
+
+      # LLM (platform-side Gemini ops)
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+      # PBX / carrier CRM API (recordings + reconciliation). No real host committed.
+      PBX_DOMAIN: ${PBX_DOMAIN:-<CARRIER_CRM_HOST>}
+      PBX_API_KEY: ${PBX_API_KEY:-}
+      PBX_NUMBER: ${PBX_NUMBER:-}
+      PBX_CRM_TOKEN: ${PBX_CRM_TOKEN:-}
+
+      # Metrics
+      METRICS_PORT: 9091
+
+      # System-health dashboard sources (the API aggregates these)
+      SYSTEM_HEALTH_AGENT_URL: ${SYSTEM_HEALTH_AGENT_URL:-http://host.docker.internal:8082/health}
+      SYSTEM_HEALTH_QDRANT_URL: ${SYSTEM_HEALTH_QDRANT_URL:-http://host.docker.internal:6333/healthz}
+      SYSTEM_HEALTH_PROMETHEUS_URL: ${SYSTEM_HEALTH_PROMETHEUS_URL:-http://host.docker.internal:9090}
+      SYSTEM_HEALTH_GRAFANA_URL: ${SYSTEM_HEALTH_GRAFANA_URL:-http://host.docker.internal:3200/api/health}
+      SYSTEM_HEALTH_CADVISOR_URL: ${SYSTEM_HEALTH_CADVISOR_URL:-http://cadvisor:8080/metrics}
+      SYSTEM_HEALTH_NODE_EXPORTER_URL: ${SYSTEM_HEALTH_NODE_EXPORTER_URL:-http://node-exporter:9100/metrics}
+      SYSTEM_HEALTH_AGENT_MONITOR_STATE_PATH: ${SYSTEM_HEALTH_AGENT_MONITOR_STATE_PATH:-}
+      SYSTEM_HEALTH_SIP_STATUS_URL: ${SYSTEM_HEALTH_SIP_STATUS_URL:-}
+
+      # Langfuse observability (self-hosted by docker-compose-monitoring.yml --profile langfuse)
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-http://uv-langfuse-web:3000}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-prod}
+    ports:
+      - "3000:3000"   # HTTP API
+      - "9091:9091"   # Prometheus metrics
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dashboard:
+    cpus: "0.35"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+    image: ${DOCKER_REGISTRY:-ghcr.io}/${GITHUB_REPOSITORY:-mudassar531/urdu-voice-platform}/dashboard:${IMAGE_TAG:-latest}
+    build:
+      context: ./services/dashboard
+      dockerfile: Dockerfile
+    container_name: uv-dashboard
+    restart: unless-stopped
+    environment:
+      # The dashboard normally talks to the API via an nginx relative /api proxy,
+      # so a build-time URL is usually unnecessary. Override only if needed.
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:3000}
+    ports:
+      - "8080:80"   # primary (smoke tests + health-check.sh hit this)
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===========================================================================
+  # VM-LEVEL MONITORING (owned by this compose; NOT re-declared in monitoring compose)
+  # ===========================================================================
+  node-exporter:
+    cpus: "0.15"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+    image: prom/node-exporter:latest
+    container_name: uv-node-exporter
+    restart: unless-stopped
+    ports:
+      - "9100:9100"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+      - /var/lib/node_exporter/textfile_collector:/var/lib/node_exporter/textfile_collector:ro
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--collector.textfile.directory=/var/lib/node_exporter/textfile_collector'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  cadvisor:
+    cpus: "0.35"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.35"
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: uv-cadvisor
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    privileged: true
+    devices:
+      - /dev/kmsg
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  promtail:
+    cpus: "0.20"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+    image: grafana/promtail:3.0.0
+    container_name: uv-promtail
+    restart: unless-stopped
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./monitoring/promtail-config.yml:/etc/promtail/config.yml:ro
+    command:
+      - -config.file=/etc/promtail/config.yml
+      - -config.expand-env=true
+    environment:
+      # Ship logs to Loki. Default to the monitoring service on the same host.
+      LOKI_URL: ${LOKI_URL:-http://loki:3100}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  mongodb_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  default:
+    name: urdu-voice-platform-network

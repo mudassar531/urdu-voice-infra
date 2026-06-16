@@ -1,0 +1,124 @@
+# Alertmanager Configuration for the Urdu Voice platform (TEMPLATE)
+# Defines how alerts are routed and which channels notify.
+#
+# SECURITY: the Telegram bot token + chat id are NOT committed. They are
+# referenced as ${TELEGRAM_BOT_TOKEN} / ${TELEGRAM_CHAT_ID} below.
+# Alertmanager does NOT expand env vars in its config by default — choose one:
+#   (a) run alertmanager with `--config.expand-env=true`, OR
+#   (b) render this file at deploy time (envsubst) before mounting it, OR
+#   (c) paste the real values in on the host only (never commit them).
+# Likewise SMTP/Slack creds are placeholders — fill via your secret store.
+
+global:
+  resolve_timeout: 5m
+  # SMTP (optional) — replace with your provider + app password (do NOT commit).
+  smtp_smarthost: '<SMTP_HOST>:587'
+  smtp_from: '<ALERT_FROM_EMAIL>'
+  smtp_auth_username: '<SMTP_USERNAME>'
+  smtp_auth_password: '<SMTP_APP_PASSWORD>'
+
+  # Slack webhook (optional)
+  slack_api_url: '<SLACK_WEBHOOK_URL>'
+
+# Route tree
+route:
+  receiver: 'default-receiver'
+  group_by: ['alertname', 'cluster', 'service']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+  routes:
+    - match:
+        severity: critical
+      receiver: 'critical-alerts'
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: true   # also send to default receiver
+
+    - match:
+        severity: warning
+      receiver: 'warning-alerts'
+      group_wait: 1m
+      repeat_interval: 4h
+
+    - match:
+        severity: info
+      receiver: 'info-alerts'
+      group_wait: 5m
+      repeat_interval: 12h
+
+# Inhibition: a higher severity suppresses lower for the same service/instance.
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname', 'service', 'instance']
+  - source_match:
+      severity: 'warning'
+    target_match:
+      severity: 'info'
+    equal: ['alertname', 'service', 'instance']
+
+# Receivers
+receivers:
+  - name: 'default-receiver'
+    webhook_configs:
+      - url: 'http://localhost:9093/api/v1/alerts'
+        send_resolved: true
+
+  - name: 'critical-alerts'
+    telegram_configs:
+      - bot_token: '${TELEGRAM_BOT_TOKEN}'
+        chat_id: ${TELEGRAM_CHAT_ID}
+        parse_mode: 'HTML'
+        message: |
+          {{ if eq .Status "firing" }}🔴 <b>CRITICAL ALERT</b>{{ else }}✅ <b>RESOLVED</b>{{ end }}
+          ━━━━━━━━━━━━━━━━━━━━
+
+          📛 <b>Alert:</b> <code>{{ .GroupLabels.alertname }}</code>
+          🏷 <b>Severity:</b> {{ .CommonLabels.severity }}
+          🖥 <b>Instance:</b> {{ .CommonLabels.instance }}
+
+          📝 <b>Description:</b>
+          {{ .CommonAnnotations.description }}
+
+          ━━━━━━━━━━━━━━━━━━━━
+          🕐 <b>Time:</b> {{ .StartsAt.Format "2006-01-02 15:04:05 UTC" }}
+          🏢 <b>Source:</b> Urdu Voice Monitoring
+        send_resolved: true
+
+  - name: 'warning-alerts'
+    telegram_configs:
+      - bot_token: '${TELEGRAM_BOT_TOKEN}'
+        chat_id: ${TELEGRAM_CHAT_ID}
+        parse_mode: 'HTML'
+        message: |
+          {{ if eq .Status "firing" }}🟡 <b>WARNING ALERT</b>{{ else }}✅ <b>RESOLVED</b>{{ end }}
+          ━━━━━━━━━━━━━━━━━━━━
+
+          📛 <b>Alert:</b> <code>{{ .GroupLabels.alertname }}</code>
+          🏷 <b>Severity:</b> {{ .CommonLabels.severity }}
+          🖥 <b>Instance:</b> {{ .CommonLabels.instance }}
+
+          📝 <b>Description:</b>
+          {{ .CommonAnnotations.description }}
+
+          ━━━━━━━━━━━━━━━━━━━━
+          🕐 <b>Time:</b> {{ .StartsAt.Format "2006-01-02 15:04:05 UTC" }}
+          🏢 <b>Source:</b> Urdu Voice Monitoring
+        send_resolved: true
+
+  - name: 'info-alerts'
+    webhook_configs:
+      - url: 'http://localhost:9093/api/v1/alerts'
+        send_resolved: true
+
+# ============================================================================
+# TELEGRAM SETUP (how to get the two secrets)
+#   1. Create a bot via @BotFather -> bot token  -> set as ${TELEGRAM_BOT_TOKEN}
+#   2. Add the bot to your channel/group, then read the chat id from:
+#      https://api.telegram.org/bot<TOKEN>/getUpdates  -> set as ${TELEGRAM_CHAT_ID}
+# Keep both OUT of git — see the env-expansion options at the top of this file.
+# ============================================================================

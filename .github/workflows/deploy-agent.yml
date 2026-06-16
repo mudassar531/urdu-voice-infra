@@ -1,0 +1,223 @@
+name: Deploy Voice Agent
+
+# ============================================================================
+# TEMPLATE workflow (urdu-voice-infra). Lives in the urdu-voice-AGENT repo
+# alongside the agent Dockerfile + docker-compose-agent.yml. Copied here as a
+# blueprint for the voice-agent VM deploy.
+#
+# REQUIRED SECRETS (Settings -> Environments staging/prod):
+#   SSH_HOST, SSH_USER, SSH_PORT, SSH_PRIVATE_KEY, DEPLOY_DIR
+# Image: ghcr.io/${{ github.repository }} (resolves to mudassar531/urdu-voice-agent).
+# Gates on tests + eval (reusable workflows in the agent repo) before build.
+# ============================================================================
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [staging, prod]
+      config_env:
+        description: "Which tenant config set to load (configs/tenants/<config_env>/)."
+        required: true
+        default: prod
+        type: choice
+        options: [prod, dev]
+
+concurrency:
+  group: deploy-agent-${{ inputs.environment || 'staging' }}-${{ inputs.config_env || 'prod' }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  tests:
+    name: Tests
+    uses: ./.github/workflows/test.yml
+
+  eval:
+    name: Eval
+    uses: ./.github/workflows/eval.yml
+    with:
+      environment: ${{ inputs.environment || 'staging' }}
+    secrets: inherit
+
+  build-and-push:
+    name: Build & push image
+    needs: [tests, eval]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      short_sha:   ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image meta
+        id: meta
+        run: |
+          IMAGE_LC="$(echo '${{ env.IMAGE }}' | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          ENV_NAME="${{ inputs.environment || 'staging' }}"
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          RELEASE_TAG="deploy-${ENV_NAME}-${STAMP}-${SHORT_SHA}"
+          { echo "image_lc=$IMAGE_LC"; echo "short_sha=$SHORT_SHA"; echo "release_tag=$RELEASE_TAG"; } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image_lc }}:${{ inputs.environment || 'staging' }}
+            ${{ steps.meta.outputs.image_lc }}:sha-${{ steps.meta.outputs.short_sha }}
+            ${{ steps.meta.outputs.image_lc }}:${{ steps.meta.outputs.release_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to ${{ inputs.environment || 'staging' }}
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'staging' }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clear stale compose file
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            mkdir -p "${{ secrets.DEPLOY_DIR }}"
+            rm -f "${{ secrets.DEPLOY_DIR }}/docker-compose-agent.yml"
+      - name: Sync docker-compose-agent.yml
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "docker-compose-agent.yml"
+          target: ${{ secrets.DEPLOY_DIR }}
+          overwrite: true
+      - name: SSH deploy
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_ENV: ${{ inputs.environment || 'staging' }}
+          CONFIG_ENV: ${{ inputs.config_env || 'prod' }}
+          DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+          GHCR_USER:  ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_LC:    ${{ github.repository }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          envs: DEPLOY_ENV,CONFIG_ENV,DEPLOY_DIR,GHCR_USER,GHCR_TOKEN,REPO_LC
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_DIR"
+            REPO_LC="$(echo "$REPO_LC" | tr '[:upper:]' '[:lower:]')"
+            EXPECTED_IMAGE="ghcr.io/${REPO_LC}:$DEPLOY_ENV"
+            CONTAINER="uv-agent"; MONITOR_CONTAINER="uv-agent-monitor"
+
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+            PREV_ID=$(docker inspect "$CONTAINER" --format '{{.Image}}' 2>/dev/null || echo "")
+            rollback() {
+              local rc=$?
+              if [ $rc -ne 0 ] && [ -n "$PREV_ID" ]; then
+                echo "::warning::rolling back to $PREV_ID"
+                docker tag "$PREV_ID" "$EXPECTED_IMAGE" || true
+                IMAGE_TAG="$DEPLOY_ENV" docker compose -f docker-compose-agent.yml up -d --force-recreate agent agent-monitor || true
+                docker logs --tail 100 "$CONTAINER" 2>&1 || true
+              fi
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              exit $rc
+            }
+            trap rollback EXIT
+
+            # IMAGE_TAG selects the GHCR tag; CONFIG_ENV selects the tenant config subfolder.
+            if [ -w .env ]; then
+              grep -q '^IMAGE_TAG=' .env 2>/dev/null || echo "IMAGE_TAG=$DEPLOY_ENV" >> .env
+              if grep -q '^CONFIG_ENV=' .env 2>/dev/null; then
+                sed -i.bak "s/^CONFIG_ENV=.*/CONFIG_ENV=$CONFIG_ENV/" .env && rm -f .env.bak
+              else echo "CONFIG_ENV=$CONFIG_ENV" >> .env; fi
+            fi
+
+            docker pull "$EXPECTED_IMAGE"
+            EXPECTED_ID=$(docker image inspect "$EXPECTED_IMAGE" --format '{{.Id}}')
+            docker rm -f "$CONTAINER" "$MONITOR_CONTAINER" 2>/dev/null || true
+            IMAGE_TAG="$DEPLOY_ENV" docker compose -f docker-compose-agent.yml up -d --force-recreate --pull always agent
+
+            echo "== wait up to 24x5s for agent health =="
+            for i in $(seq 1 24); do
+              STATUS=$(docker inspect "$CONTAINER" --format '{{.State.Status}}' 2>/dev/null || echo "absent")
+              HEALTH=$(docker inspect "$CONTAINER" --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null || echo "absent")
+              if [ "$STATUS" = "running" ] && { [ "$HEALTH" = "healthy" ] || curl -fsS http://127.0.0.1:8082/health >/dev/null 2>&1; }; then
+                echo "agent healthy after ${i} attempt(s)"; break
+              fi
+              [ "$i" = "24" ] && { echo "::error::agent not healthy (status=$STATUS health=$HEALTH)"; exit 1; }
+              sleep 5
+            done
+
+            IMAGE_TAG="$DEPLOY_ENV" docker compose -f docker-compose-agent.yml up -d --force-recreate --pull always agent-monitor
+            RUNNING_ID=$(docker inspect "$CONTAINER" --format '{{.Image}}')
+            [ "$RUNNING_ID" = "$EXPECTED_ID" ] || { echo "::error::agent running $RUNNING_ID, pulled $EXPECTED_ID"; exit 1; }
+            docker image prune -f
+            docker logout ghcr.io || true
+            echo "deploy OK"
+      - name: Dump logs on failure
+        if: failure()
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            docker ps -a --filter name=uv-agent || true
+            docker logs --tail 200 uv-agent 2>&1 || true
+
+  smoke:
+    name: Post-deploy smoke
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'staging' }}
+    steps:
+      - name: Hit /health via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              if curl -fsS http://127.0.0.1:8082/health >/dev/null; then
+                echo "health OK after ${i} attempt(s)"; exit 0
+              fi
+              sleep 3
+            done
+            echo "::error::/health did not return 200 within timeout"; exit 1

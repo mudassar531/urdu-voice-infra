@@ -1,0 +1,244 @@
+name: Deploy Monitoring
+
+# ============================================================================
+# TEMPLATE workflow (urdu-voice-infra). Syncs the monitoring config + recreates
+# the stack. No images are built — every service uses an upstream image pinned
+# in docker-compose-monitoring.yml.
+#
+# REQUIRED SECRETS (Settings -> Environments staging/monitoring):
+#   SSH_HOST, SSH_USER, SSH_PORT, SSH_PRIVATE_KEY, DEPLOY_DIR
+# If you use Telegram alerting, set TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in the
+# VM's .env (and run alertmanager with --config.expand-env, or envsubst the
+# config) — never commit them.
+#
+# Flow: check (content-hash gate) -> deploy (sync + pull + recreate, rollback) -> smoke
+# ============================================================================
+on:
+  push:
+    branches: [staging]
+    paths:
+      - 'docker-compose-monitoring.yml'
+      - 'monitoring/**'
+      - '.github/workflows/deploy-monitoring.yml'
+  workflow_dispatch:
+    inputs:
+      services:
+        description: "Which services to recreate"
+        required: true
+        default: all
+        type: choice
+        options: [all, prometheus, grafana, langfuse, langfuse-web, langfuse-worker]
+      force:
+        description: "Deploy even if no monitoring files changed"
+        required: false
+        default: false
+        type: boolean
+      include_full_profile:
+        description: "Also bring up --profile full (loki, promtail, alertmanager, caddy)"
+        required: false
+        default: false
+        type: boolean
+      include_langfuse_profile:
+        description: "Also bring up --profile langfuse"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-monitoring
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for changes
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'staging' || 'monitoring' }}
+    outputs:
+      should_deploy: ${{ steps.decide.outputs.should_deploy }}
+      new_hash:      ${{ steps.local.outputs.hash }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute local hash
+        id: local
+        run: |
+          set -euo pipefail
+          HASH=$( { find docker-compose-monitoring.yml monitoring -type f -print0 | sort -z | xargs -0 sha256sum; } | sha256sum | awk '{print $1}')
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+      - name: Set up SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "${{ secrets.SSH_PORT || 22 }}" "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+      - name: Read stored hash and decide
+        id: decide
+        env:
+          FORCE: ${{ inputs.force || 'false' }}
+          LOCAL_HASH: ${{ steps.local.outputs.hash }}
+        run: |
+          set -euo pipefail
+          STORED=$(ssh -o BatchMode=yes -i ~/.ssh/id_deploy -p "${{ secrets.SSH_PORT || 22 }}" \
+            "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" \
+            "cat '${{ secrets.DEPLOY_DIR }}/.monitoring-hash' 2>/dev/null || echo ''")
+          if [ "$STORED" = "$LOCAL_HASH" ] && [ "$FORCE" != "true" ]; then
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    name: Deploy monitoring
+    needs: check
+    if: needs.check.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'staging' || 'monitoring' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Back up current compose + config on VM
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          script: |
+            set -euo pipefail
+            DEPLOY_DIR="${{ secrets.DEPLOY_DIR }}"
+            mkdir -p "$DEPLOY_DIR"; cd "$DEPLOY_DIR"
+            BACKUP_DIR=".backup-$(date -u +%Y%m%d-%H%M%S)"; mkdir -p "$BACKUP_DIR"
+            [ -f docker-compose-monitoring.yml ] && cp docker-compose-monitoring.yml "$BACKUP_DIR/" || true
+            [ -d monitoring ] && cp -r monitoring "$BACKUP_DIR/" || true
+            ls -dt .backup-* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+            rm -f docker-compose-monitoring.yml; rm -rf monitoring
+      - name: Sync compose file
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "docker-compose-monitoring.yml"
+          target: ${{ secrets.DEPLOY_DIR }}
+          overwrite: true
+      - name: Sync monitoring/ config directory
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: "monitoring"
+          target: ${{ secrets.DEPLOY_DIR }}
+          overwrite: true
+          strip_components: 0
+      - name: Pull, recreate, verify (with rollback)
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_DIR:       ${{ secrets.DEPLOY_DIR }}
+          SERVICES_INPUT:   ${{ inputs.services || 'all' }}
+          NEW_HASH:         ${{ needs.check.outputs.new_hash }}
+          INCLUDE_FULL:     ${{ inputs.include_full_profile || 'false' }}
+          INCLUDE_LANGFUSE: ${{ inputs.include_langfuse_profile || 'false' }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
+          envs: DEPLOY_DIR,SERVICES_INPUT,NEW_HASH,INCLUDE_FULL,INCLUDE_LANGFUSE
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_DIR"
+            COMPOSE="docker compose -f docker-compose-monitoring.yml"
+            [ "$INCLUDE_FULL" = "true" ] && COMPOSE="$COMPOSE --profile full"
+            if [ "$INCLUDE_LANGFUSE" = "true" ] || [ "$SERVICES_INPUT" = "langfuse" ] \
+               || [ "$SERVICES_INPUT" = "langfuse-web" ] || [ "$SERVICES_INPUT" = "langfuse-worker" ]; then
+              COMPOSE="$COMPOSE --profile langfuse"
+            fi
+            LANGFUSE_SERVICES="langfuse-postgres langfuse-clickhouse langfuse-minio langfuse-redis langfuse-worker langfuse-web"
+            LANGFUSE_CONTAINERS="uv-langfuse-postgres uv-langfuse-clickhouse uv-langfuse-minio uv-langfuse-redis uv-langfuse-worker uv-langfuse-web"
+            if [ "$SERVICES_INPUT" = "all" ]; then SERVICES=""
+            elif [ "$SERVICES_INPUT" = "langfuse" ]; then SERVICES="$LANGFUSE_SERVICES"
+            else SERVICES="$SERVICES_INPUT"; fi
+
+            LATEST_BACKUP=$(ls -dt .backup-* 2>/dev/null | head -1 || echo "")
+            rollback() {
+              local rc=$?
+              if [ $rc -ne 0 ] && [ -n "$LATEST_BACKUP" ] && [ -d "$LATEST_BACKUP" ]; then
+                [ -f "$LATEST_BACKUP/docker-compose-monitoring.yml" ] && cp "$LATEST_BACKUP/docker-compose-monitoring.yml" . || true
+                [ -d "$LATEST_BACKUP/monitoring" ] && { rm -rf monitoring; cp -r "$LATEST_BACKUP/monitoring" .; }
+                $COMPOSE up -d --force-recreate $SERVICES || true
+              fi
+              exit $rc
+            }
+            trap rollback EXIT
+
+            $COMPOSE pull $SERVICES
+            $COMPOSE up -d --force-recreate $SERVICES
+            sleep 5
+
+            if [ -z "$SERVICES" ]; then
+              TARGETS="uv-prometheus uv-grafana"
+              [ "$INCLUDE_FULL" = "true" ] && TARGETS="$TARGETS uv-loki uv-promtail-monitoring uv-alertmanager uv-caddy"
+              [ "$INCLUDE_LANGFUSE" = "true" ] && TARGETS="$TARGETS $LANGFUSE_CONTAINERS"
+            elif [ "$SERVICES_INPUT" = "langfuse" ]; then TARGETS="$LANGFUSE_CONTAINERS"
+            else TARGETS="uv-$SERVICES"; fi
+            for C in $TARGETS; do
+              STATUS=$(docker inspect "$C" --format '{{.State.Status}}' 2>/dev/null || echo "absent")
+              [ "$STATUS" = "running" ] || { echo "::error::$C status=$STATUS"; exit 1; }
+            done
+            docker image prune -f
+            echo "$NEW_HASH" > .monitoring-hash
+            echo "monitoring deploy OK"
+
+  skipped:
+    name: No-op (no config changes)
+    needs: check
+    if: needs.check.outputs.should_deploy != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "::notice::monitoring config unchanged — re-run with force=true to deploy anyway."
+
+  smoke:
+    name: Post-deploy smoke
+    needs: [check, deploy]
+    if: needs.check.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'staging' || 'monitoring' }}
+    steps:
+      - name: Health check Prometheus + Grafana (+ Loki/Alertmanager if full)
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          INCLUDE_FULL:     ${{ inputs.include_full_profile || 'false' }}
+          INCLUDE_LANGFUSE: ${{ inputs.include_langfuse_profile || 'false' }}
+          SERVICES_INPUT:   ${{ inputs.services || 'all' }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: INCLUDE_FULL,INCLUDE_LANGFUSE,SERVICES_INPUT
+          script_stop: true
+          script: |
+            set -euo pipefail
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              PROM_OK=1; GRAF_OK=1; LOKI_OK=1; ALERT_OK=1; LANGFUSE_OK=1
+              curl -fsS http://127.0.0.1:9090/-/healthy  >/dev/null || PROM_OK=0
+              curl -fsS http://127.0.0.1:3200/api/health >/dev/null || GRAF_OK=0
+              if [ "$INCLUDE_FULL" = "true" ]; then
+                curl -fsS http://127.0.0.1:3100/ready     >/dev/null || LOKI_OK=0
+                curl -fsS http://127.0.0.1:9093/-/healthy >/dev/null || ALERT_OK=0
+              fi
+              if [ "$INCLUDE_LANGFUSE" = "true" ] || [ "$SERVICES_INPUT" = "langfuse" ] \
+                 || [ "$SERVICES_INPUT" = "langfuse-web" ] || [ "$SERVICES_INPUT" = "langfuse-worker" ]; then
+                curl -fsS http://127.0.0.1:3300/api/public/health >/dev/null || LANGFUSE_OK=0
+              fi
+              if [ "$PROM_OK" = "1" ] && [ "$GRAF_OK" = "1" ] && [ "$LOKI_OK" = "1" ] \
+                 && [ "$ALERT_OK" = "1" ] && [ "$LANGFUSE_OK" = "1" ]; then
+                echo "smoke OK after ${i} attempt(s)"; exit 0
+              fi
+              sleep 3
+            done
+            echo "::error::one or more monitoring endpoints not 2xx within timeout"; exit 1

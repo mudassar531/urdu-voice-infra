@@ -1,0 +1,113 @@
+# ============================================================================
+# docker-compose-agent.yml — Agent stack (urdu-voice-infra TEMPLATE)
+# ============================================================================
+# The voice-agent VM: the LiveKit worker + its health/observability watchdog
+# sidecar + the per-tenant Qdrant vector store.
+#
+# Built from the urdu-voice-agent repo (build context `.` assumes this compose
+# sits at that repo root, or override `image:` to pull from GHCR).
+#
+# Two ports to keep straight:
+#   8088 — LiveKit AgentServer worker. OUTBOUND-only to LiveKit Cloud; NOT
+#          published (no inbound port needed).
+#   8082 — stdlib health/observability HTTP server (/health, /metrics,
+#          /network/topology, /network/telephony). The only published agent port.
+#
+# All real registries/creds/phones are placeholders or .env references.
+# ============================================================================
+
+services:
+  agent:
+    # On servers IMAGE_TAG (staging|prod) selects the GHCR image; locally the
+    # build block lets `docker compose build` work from the agent repo.
+    image: ${DOCKER_REGISTRY:-ghcr.io}/${AGENT_REPOSITORY:-mudassar531/urdu-voice-agent}:${IMAGE_TAG:-staging}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: uv-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      HEALTH_PORT: 8082
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-http://uv-langfuse-web:3000}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-prod}
+    ports:
+      - "8082:8082"   # health/metrics only — 8088 is outbound-only, not published
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8082/health', timeout=3).read()\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    networks:
+      - urduvoice
+
+  agent-monitor:
+    # Same image as the agent; runs the watchdog loop instead of the worker.
+    image: ${DOCKER_REGISTRY:-ghcr.io}/${AGENT_REPOSITORY:-mudassar531/urdu-voice-agent}:${IMAGE_TAG:-staging}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: uv-agent-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python", "scripts/agent_monitor.py", "loop"]
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      MONITOR_HEALTH_URL: http://agent:8082/health
+      MONITOR_STATE_PATH: /state/agent-monitor-state.json
+      MONITOR_INTERVAL_SECONDS: ${MONITOR_INTERVAL_SECONDS:-3600}
+      MONITOR_INITIAL_DELAY_SECONDS: ${MONITOR_INITIAL_DELAY_SECONDS:-30}
+      MONITOR_NOTIFY_MODE: ${MONITOR_NOTIFY_MODE:-failures_only}
+      MONITOR_FIRST_SUCCESS_HOURS: ${MONITOR_FIRST_SUCCESS_HOURS:-24}
+      # Telegram alerting for the sidecar (strip-safe: empty unless set in .env).
+      MONITOR_TELEGRAM_BOT_TOKEN: ${MONITOR_TELEGRAM_BOT_TOKEN:-}
+      MONITOR_TELEGRAM_CHAT_ID: ${MONITOR_TELEGRAM_CHAT_ID:-}
+      MONITOR_TELEGRAM_THREAD_ID: ${MONITOR_TELEGRAM_THREAD_ID:-}
+      # The DID the monitor places its synthetic probe call against (a tenant DID).
+      MONITOR_CALLED_PHONE: ${MONITOR_CALLED_PHONE:-+92XXXXXXXXXX}
+    volumes:
+      - monitor_state:/state
+    depends_on:
+      agent:
+        condition: service_healthy
+    networks:
+      - urduvoice
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: uv-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - urduvoice
+
+volumes:
+  qdrant_data:
+  monitor_state:
+
+networks:
+  urduvoice:
+    driver: bridge
