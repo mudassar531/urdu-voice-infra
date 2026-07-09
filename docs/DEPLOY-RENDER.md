@@ -18,6 +18,24 @@ Two services:
 
 ---
 
+## Option 0 — one command (scripts/render-deploy.sh)
+
+Fastest hands-off path. On your machine (needs `bash`, `curl`, `python3`):
+
+```bash
+export RENDER_API_KEY=rnd_xxx           # rotate the shared one first
+export LIVEKIT_URL=wss://cypher-llm-....livekit.cloud
+export LIVEKIT_API_KEY=...  LIVEKIT_API_SECRET=...  SONIOX_API_KEY=...
+./scripts/render-deploy.sh
+```
+
+It creates both free services from the public repos, wires the cross-URLs, and
+triggers the deploys. Then do §0 (rotate) and the keep-alive step. If the Render
+API rejects a field, paste the error back and it's a quick fix. Prefer clicks?
+Use Option A.
+
+---
+
 ## 0. Before you start — rotate your secrets 🔐
 
 The LiveKit secret, Soniox key, and Render key were shared in chat, so treat
