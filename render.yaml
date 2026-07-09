@@ -1,0 +1,96 @@
+# Render Blueprint — Urdu voice-agent web demo (free tier).
+#
+# Two services, one click:
+#   1) urdu-voice-agent   — Docker web service: LiveKit worker + token/lead API
+#                           (RUN_TOKEN_SERVER=1 runs both in one container).
+#   2) urdu-voice-landing — static site: the React landing page.
+#
+# Each service builds from its own repo via the per-service `repo` field, so this
+# single blueprint (living in urdu-voice-infra) provisions both. All three repos
+# must be connected to your Render account / GitHub.
+#
+# FREE-TIER NOTES (read docs/DEPLOY-RENDER.md):
+#   * Free web services sleep after 15 min idle (~1 min cold start) and have
+#     512 MB / 0.1 CPU → good for a single-call demo, not production. Keep the
+#     agent warm with an external ping to /health (see the runbook).
+#   * Secrets (LIVEKIT_*, SONIOX_API_KEY, …) are `sync: false` → you set them in
+#     the Render dashboard; they are never committed.
+#   * After the first deploy, wire the two cross-URLs:
+#       - agent   ALLOWED_ORIGINS   = https://urdu-voice-landing.onrender.com
+#       - landing VITE_TOKEN_API_URL = https://urdu-voice-agent.onrender.com
+#     then trigger a redeploy of the landing site (build-time env).
+
+services:
+  # --- 1) Agent worker + token/lead API (Docker) -----------------------------
+  - type: web
+    name: urdu-voice-agent
+    runtime: docker
+    repo: https://github.com/mudassar531/urdu-voice-agent
+    branch: claude/urdu-voice-agent-plan-rs1j4b
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      # Web-demo wiring (safe to commit).
+      - key: RUN_TOKEN_SERVER
+        value: "1"
+      - key: AGENT_NAME
+        value: voice-agent
+      - key: SINGLE_TENANT_MODE
+        value: "true"
+      - key: MULTI_TENANT_STRICT_ROUTING
+        value: "false"
+      - key: DEFAULT_TENANT_SLUG
+        value: urdu-demo
+      # Free-tier resource tuning: 1 idle worker, skip KB prewarm (KB is off).
+      - key: NAVAI_NUM_IDLE_PROCESSES
+        value: "1"
+      - key: NAVAI_INIT_PROCESS_TIMEOUT
+        value: "45"
+      - key: NAVAI_PREWARM_KB
+        value: "0"
+      - key: LOG_LEVEL
+        value: INFO
+      # Secrets + cross-URL — set in the dashboard after connecting the repo.
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: SONIOX_API_KEY
+        sync: false
+      # Optional: only needed if you switch the tenant LLM to the Gemini fallback
+      # (llm.provider: gemini_api). Leave unset for the default Gemma-on-LiveKit.
+      - key: GOOGLE_API_KEY
+        sync: false
+
+  # --- 2) Landing page (static site) -----------------------------------------
+  - type: web
+    name: urdu-voice-landing
+    runtime: static
+    repo: https://github.com/mudassar531/urdu-voice-platform
+    branch: claude/urdu-voice-agent-plan-rs1j4b
+    rootDir: services/landing
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    autoDeploy: false
+    envVars:
+      # Base URL of the agent token server (service #1). Baked in at build time,
+      # so redeploy this site after setting it. Set in the dashboard.
+      - key: VITE_TOKEN_API_URL
+        sync: false
+    routes:
+      # SPA fallback so client-side routes resolve to index.html.
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: SAMEORIGIN

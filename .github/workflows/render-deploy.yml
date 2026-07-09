@@ -1,0 +1,42 @@
+name: Deploy to Render
+
+# Deploys the Urdu voice web demo (agent Docker service + landing static site)
+# to Render, running on GitHub's runners (which can reach the Render API).
+#
+# One-time setup — add these repo secrets under
+#   Settings → Secrets and variables → Actions → New repository secret:
+#     RENDER_API_KEY, LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, SONIOX_API_KEY
+# Then run this workflow from the Actions tab (Run workflow). Re-run any time.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/urdu-voice-agent-plan-rs1j4b]
+    paths:
+      - '.github/workflows/render-deploy.yml'
+      - 'scripts/render-deploy.sh'
+      - 'render.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to Render (create/update services + trigger builds)
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
+          LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+          SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "::error::Missing repo secrets. Add RENDER_API_KEY, LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, SONIOX_API_KEY (Settings → Secrets → Actions)."
+            exit 1
+          fi
+          chmod +x scripts/render-deploy.sh
+          bash scripts/render-deploy.sh
