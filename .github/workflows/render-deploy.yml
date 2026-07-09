@@ -10,6 +10,12 @@ name: Deploy to Render
 
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/urdu-voice-agent-plan-rs1j4b]
+    paths:
+      - '.github/workflows/render-deploy.yml'
+      - 'scripts/render-deploy.sh'
+      - 'render.yaml'
 
 permissions:
   contents: read
